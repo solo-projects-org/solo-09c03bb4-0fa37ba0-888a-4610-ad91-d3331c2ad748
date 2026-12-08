@@ -1,0 +1,1 @@
+{"error":{"code":"conflict","message":"复议轮次编号已过期或不匹配：旧轮次决定即使迟到也不能结案","details":{"reason":"stale_round","case_id":"RC-4feb6a96fb7f4965","submitted_round_no":1,"current_round":2,"round_status":"superseded","hint":"请使用本轮编号 round_no=2 提交决定"}}}

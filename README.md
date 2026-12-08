@@ -5,10 +5,19 @@
 整点响应活动；按场输出削峰量、反弹量、净削减量，并附所用基准日。实测缺报
 或基准日凑不齐时返回 `pending_verification`（待核），**暂不出数**。
 
+在初版“补报/更正/普通复核”之上，本版新增**旧改报复议**：复核员可凭原报告号
+对**已通过或已退回**的旧改报发起复议；复议按“案件—轮次—决定”管理，提交决定
+必须带本轮编号，旧轮迟到决定返回 409 且不能结案，历次决定可查；复议期间照常
+受理同小时新改报。读数查询与核算统一按“初报/补报/普通待复核改报/已通过改报中、
+按最初报送顺序取最新一笔”取数，退回改报也走这条规则；复议状态与生效读数在
+同一事务提交，失败回滚、继续按原状态供数。
+
 - 技术栈：FastAPI 0.115 + Pydantic v2 + SQLite（标准库 `sqlite3`，WAL）+ Uvicorn
 - 启动方式：`docker compose up -d --build`（或本地 venv + uvicorn）
-- 可重现走查：`bash scripts/reproduce.sh`（38 项关键断言全部通过，证据在 `docs/reproduce-output/`）
-- 自动化测试：`19 passed`（`tests/`，覆盖窗口截断、基准选择、数学口径、复核退回、HTTP 全链路）
+- 可重现走查：`bash scripts/reproduce.sh`（38 项断言全过，证据在 `docs/reproduce-output/`）
+- 复议走查：`bash scripts/reproduce_reconsideration.sh`（**88 项断言全过**，证据在 `docs/reconsideration-output/`）
+- 自动化测试：**26 passed**（`tests/` 4 个文件；覆盖窗口截断、基准选择、数学口径、
+  普通复核退回、HTTP 全链路，以及复议轮次 fencing、统一取数顺序、事务回滚与别名路由）
 
 ---
 
@@ -16,7 +25,7 @@
 
 | 任务要求 | 实现位置 / 行为 |
 | --- | --- |
-| FastAPI 核算接口 | `app/main.py`，19 个路由，Swagger `/docs` |
+| FastAPI 核算接口 | `app/main.py`，27 个路径模板 / 33 个操作，统一错误信封，Swagger `/docs` |
 | SQLite 保存可补报、更正的 UTC 小时电量 | `reading_reports`（不可变报数流水）+ `hourly_readings`（每小时当前生效值），`app/db.py` |
 | 不跨日、互不重叠的整点响应活动 | `response_activities`；请求校验整点/`0<start<end≤24`/同一 UTC 日；服务层半开区间重叠判定（首尾相接允许），重叠返回 409 |
 | 按场查削峰、反弹、净削减 | `GET /api/v1/sites/{site_id}/activities/{activity_id}/accounting` 与 `GET /api/v1/sites/{site_id}/accounting`（该场全部活动汇总） |
@@ -30,9 +39,16 @@
 | 缺报或凑不齐基准日 → 待核、暂不出数 | `status="pending_verification"`，`metrics=null`，`pending_reasons` 给出 `missing_actuals` / `insufficient_baseline_days` 及缺失小时/已找到天数 |
 | 补报与复核可交错 | 报数与复核是独立提交的事务；不同场地/小时互不阻塞；同一小时同时只允许一笔待复核改报 |
 | 一次查询只按同一份已提交数据核算 | 每次核算在单个 SQLite 读事务快照内完成；响应回传 `data_revision` 与输入 `snapshot_hash`；每次查询落库 `accounting_runs`，可按 `run_id` 回放 |
-| 改报被退回后仍按原数据出数 | 更正提交后作为当前提交数据临时生效；`/reviews/{id}/reject` 把该小时生效值还原为 `prev_report_id` 原报告；退回后查询即恢复原数（走查中 53 → 43） |
-| Docker Compose 启动 | `Dockerfile` + `docker-compose.yml`（卷持久化 `/data`，健康检查） |
-| 可重现补报前后结果的 API 请求 | `scripts/reproduce.sh`（curl 序列）+ `scripts/verify_reproduce.py` 断言 + `docs/reproduce-output/*.json` 真实响应 |
+| 改报被退回后仍按原数据出数 | 退回把改报置 `rejected` 并按统一取数规则重算生效指针（单链下即还原原报告；走查中 53 → 43） |
+| **凭原报告号发起复议；已通过/已退回都能复议** | `POST /api/v1/reconsiderations`（body 带 `report_id`）或路径式 `POST /api/v1/reports/{report_id}/reconsiderations`；仅 `correction` 且状态 `approved/rejected` 可发起；pending 改报引导走普通复核（409），初报/补报 409，未知报告 404 |
+| **复议决定须带本轮编号；旧轮迟到不能结案** | 案件维护 `current_round`，每轮一行；`POST /reconsiderations/{case_id}/decisions`（同义 `/decide`、快捷 `/approve`、`/reject`）必带 `round_no`（亦接受 `round_number/round/current_round` 别名）；缺失 → 422；编号过期/轮次已 superseded/已决 → 409 `details.reason=stale_round`，不写决定、不结案、不动读数 |
+| **历次决定可查** | `reconsideration_decisions` 只追加（含提交轮号、结论、决定人、决定瞬间生效读数快照）；`GET /reconsiderations/{case_id}` 返回案件+全部 rounds+decisions；`GET /reports/{report_id}/reconsiderations` 按原报告号聚合；`GET /reconsiderations?report_id=&site_id=&status=&hour=` 过滤 |
+| **复议期间照常受理同小时新改报** | 复议是独立案件/轮次记录，不设置小时级阻塞；开放复议期间 `POST /corrections` 同小时新改报照常 201（`tests/test_reconsideration.py` 与复议走查 07 号请求实证） |
+| **统一取数规则：合格集合中按最初报送顺序取最新一笔；退回同规则** | `service.select_effective_report_row`：合格集合 = `initial/supplement` + `correction` 且 `review_state∈(pending,approved)`；排序 `submitted_at ASC, rowid ASC` 取末笔（`rowid` 保证同毫秒确定性）；所有写入经 `recompute_effective_reading` 维护 `hourly_readings`；普通退回、复议决定均调用；核算 `hourly_detail[]` 附 `selection_candidates`/`selection_selected_report_id`/`selection_matches_materialized` |
+| **复议状态与生效读数一同提交；失败按原状态供数** | 决定在单个 `BEGIN IMMEDIATE` 事务内完成：追加决定 → 轮次/案件结案 → 翻转原改报 `review_state/recon_state` → 按规则重算生效读数 → `dataset_revision+1`；异常整体回滚（有 monkeypatch 注入 `recompute` 失败的回滚测试，以及旧库 schema 迁移自检） |
+| Docker Compose 启动 | `Dockerfile`（python:3.11-slim + pinned requirements + 健康检查）+ `docker-compose.yml`（端口 8000、命名卷 `/data`、健康检查、重启策略）+ `.dockerignore` + `Makefile`；本版未新增第三方依赖，原 Compose 可直接 `up --build` |
+| 可重现补报前后结果的 API 请求 | `scripts/reproduce.sh`（18 个 curl 请求）+ `scripts/verify_reproduce.py`（38 项断言）+ `docs/reproduce-output/*.json` 真实响应 |
+| 可重现旧改报复议全链 API 请求 | `scripts/reproduce_reconsideration.sh`（20 个请求，含 409/422 错误与状态码留证）+ `scripts/verify_reconsideration.py`（88 项断言）+ `docs/reconsideration-output/`（20 份响应、20 份 `.status`、运行日志、OpenAPI、全量 pytest 日志） |
 
 ---
 
@@ -134,10 +150,83 @@ POST /reviews/{id}/reject                    -> rejected，生效值还原为 pr
 - 每次核算写入 `accounting_runs`（状态、哈希、版本、完整结果 JSON），
   `GET /api/v1/accounting/runs/{run_id}` 可回放当次结果。
 
-> 语义取舍：更正提交后即作为当前提交数据参与核算、复核退回再还原原数——这是对
-> “改报被退回后仍按原数据出数”最直接的可观测实现（走查中可看到 53 → 43 的回转）。
-> 如果业务规定“复核通过前更正一律不生效”，把 `submit_correction` 中
-> `hourly_readings` 的更新移到 `approve` 分支即可，其余流程不变。
+> 语义取舍：更正提交后即作为当前提交数据参与核算、复核退回再按统一取数规则
+> 重算生效值——这是对“改报被退回后仍按原数据出数”最直接的可观测实现（走查中
+> 可看到 53 → 43 的回转）。所有生效指针都由 2.8 的统一取数规则派生，不再手工
+> 还原 `prev_report_id`；若业务规定“复核通过前更正一律不生效”，只需把合格集合
+> 中的 `correction + pending` 去掉（`service.ELIGIBLE_REPORT_WHERE` 一处），
+> 其余状态机与复议流程不变。
+
+### 2.8 统一取数规则（读数查询与核算共用）
+
+对任意 `(site_id, hour)`，从报数流水 `reading_reports` 中取**合格集合**：
+
+- `report_kind = initial`（初报）或 `supplement`（补报）；
+- 或 `report_kind = correction` 且 `review_state ∈ {pending, approved}`
+  （普通待复核改报、已通过的改报；复议翻案后的旧改报会被翻转成 approved/rejected，
+  因而天然落入/退出集合）。
+
+在合格集合中按**最初报送顺序**排序 `submitted_at ASC, rowid ASC`，取最后一笔
+（最新一笔）作为该小时当前生效读数；`rowid` 是 SQLite 插入顺序，用于同一毫秒内
+的确定性 tie-break。已退回（`rejected`）的改报永远不参与取数。
+
+- 该规则的唯一实现是 `app/service.py::select_effective_report_row`；
+  `recompute_effective_reading` 在**每个写事务内**把结果 upsert 进
+  `hourly_readings`（指针变化时 `version+1`），核算与 `GET /readings` 都读这张
+  快照表，因此三者永远同口径。
+- 服务启动时 `reconcile_all_effective_readings` 对全库按规则对齐一次（幂等自愈，
+  也用于旧库迁移；`db.init_db` 同时完成 additive 列迁移）。
+- 核算响应的 `hourly_detail[]` 对每个活动/恢复小时给出 `selection_candidates`
+  （全部报数链、是否合格、是否被规则选中）、`selection_selected_report_id` 与
+  `selection_matches_materialized`，可直接审计取数过程。
+
+### 2.9 复议状态机与轮次 fencing
+
+```
+POST /api/v1/reconsiderations {report_id(原报告号), initiated_by?, reason?}
+  （或 POST /api/v1/reports/{report_id}/reconsiderations）
+        │  仅 correction 且 review_state ∈ {approved, rejected}
+        ▼
+reconsideration_cases(status=open, current_round=1)
+reconsideration_rounds(round_no=1, status=open)
+        │
+        ├── 复议期间：同小时新改报照常 POST /corrections（独立普通复核链，不阻塞）
+        │
+        ├── POST /reconsiderations/{case_id}/rounds        开新一轮
+        │      → 新 round_no = max+1；未决旧轮置 superseded；case.current_round 更新
+        │
+        └── POST /reconsiderations/{case_id}/decisions      提交决定（必带 round_no）
+               {round_no, decision: approve|reject, decided_by?, note?}
+               （别名：/decide；快捷 /approve、/reject；字段别名 round_number/round、
+                 outcome/result；取值别名 approved/rejected）
+               │
+               ├─ round_no 缺失 → 422
+               ├─ round_no ≠ case.current_round 或该轮非 open
+               │     → 409 conflict, details.reason="stale_round"
+               │       （旧轮决定即使迟到也不能结案：无任何写入）
+               └─ 校验通过 → 单个 BEGIN IMMEDIATE 事务原子提交：
+                     1. 追加 reconsideration_decisions（只追加，含 applied_* 生效快照）
+                     2. 本轮 rounds.status=decided（记 decided_at）
+                     3. cases.status=decided, final_decision, decided_at
+                     4. 原改报 review_state/recon_state 翻转为 approve→approved /
+                        reject→rejected，并写 recon_case/round/decision/人/时间/备注
+                        （原普通复核的 reviewed_by/reviewed_at/review_note 保留不动）
+                     5. recompute_effective_reading 按 2.8 规则重算该小时生效值
+                     6. dataset_revision +1
+                  任一步失败 → ROLLBACK，案件仍 open、原状态与原读数继续供数
+```
+
+语义要点：
+
+- **复议通过（approve）**= 认定旧改报读数正确：旧改报翻为 `approved`，重新进入
+  合格集合；但若同小时存在**报送更晚**的待复核/已通过改报，规则仍选更新的那笔
+  （走查中复议通过瞬间生效的是更新的待复核新改报 65，退回新改报后才落到旧改报 60）。
+- **复议驳回（reject）**= 不支持旧改报：旧改报翻为 `rejected` 退出集合，生效值
+  按规则落到链上最近的其它合格报告（可撤销一笔“当初误通过”的旧改报）。
+- 一个案件可开多轮；已结案案件也可再开新一轮重新审理。所有轮次与决定都在
+  `GET /reconsiderations/{case_id}` 与 `GET /reports/{report_id}/reconsiderations`
+  中按时间顺序可查；被 fencing 拒绝的迟到决定不产生决定记录（它根本未进入领域
+  事务），其 409 响应由走查脚本原样留证。
 
 ---
 
@@ -146,21 +235,26 @@ POST /reviews/{id}/reject                    -> rejected，生效值还原为 pr
 ```
 /workspace
 ├── app/
-│   ├── main.py          # FastAPI 路由、异常信封、生命周期建表
+│   ├── main.py          # FastAPI 路由（含复议 8 个操作）、异常信封、生命周期建表/对齐
 │   ├── config.py        # 环境变量与口径常量
-│   ├── db.py            # SQLite 连接、schema、事务、revision
+│   ├── db.py            # SQLite 连接、schema（含复议三表）、additive 迁移、事务、revision
 │   ├── timeutil.py      # UTC 整点解析/枚举、工作日
-│   ├── schemas.py       # Pydantic 请求模型与校验
+│   ├── schemas.py       # Pydantic 请求模型与校验（含复议轮次/决定、字段别名）
 │   ├── errors.py        # ApiError -> 400/404/409
-│   ├── service.py       # 窗口截断、基准选择、核算公式、报数/复核状态机
-│   └── demo.py          # 固定示范场景（PARK-01/02/03，单一事实来源）
+│   ├── service.py       # 窗口截断、基准选择、核算公式、报数/复核状态机、
+│   │                    #   统一取数规则、复议案件/轮次/决定与轮次 fencing
+│   └── demo.py          # 固定示范场景（PARK-01/02/03，单一事实来源；重置含复议表清理）
 ├── scripts/
-│   ├── reproduce.sh         # 补报前后 + 复核交错的 curl 走查（18 个请求）
-│   ├── verify_reproduce.py  # 对响应证据做 38 项断言
-│   ├── jget.py              # shell 用 JSON 点路径取值
-│   └── seed_demo.py         # 不走 HTTP 直接载入示范数据
-├── tests/               # 19 个 pytest（窗口/基准/数学/API 全链路）
-├── docs/reproduce-output/  # 真实运行保存的响应 JSON、完整日志、pytest/compose 证据
+│   ├── reproduce.sh              # 补报前后 + 复核交错的 curl 走查（18 个请求）
+│   ├── reproduce_reconsideration.sh  # 旧改报复议 -> 轮次 fencing -> 退回新改报（20 请求）
+│   ├── verify_reproduce.py       # 对补报走查证据做 38 项断言
+│   ├── verify_reconsideration.py # 对复议走查证据做 88 项断言
+│   ├── jget.py                   # shell 用 JSON 点路径取值
+│   └── seed_demo.py              # 不走 HTTP 直接载入示范数据
+├── tests/               # 26 个 pytest（窗口/基准/数学/普通复核/HTTP 全链路/复议）
+├── docs/
+│   ├── reproduce-output/      # 补报走查真实响应 JSON、日志、pytest/compose 证据
+│   └── reconsideration-output/ # 复议走查 20 份响应 + .status 码 + 日志 + OpenAPI + pytest 日志
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .dockerignore
@@ -184,6 +278,9 @@ curl -s http://localhost:8000/health
 
 # 可重现补报前后结果（在宿主机执行，需要 curl 与 python3）
 bash scripts/reproduce.sh
+
+# 可重现旧改报复议全链（轮次 fencing + 复议通过后退回新改报，88 项断言）
+bash scripts/reproduce_reconsideration.sh
 
 docker compose logs -f api
 docker compose down               # 停止并移除容器；数据卷 park_peak_accounting_data 保留
@@ -347,7 +444,53 @@ curl -s -X POST http://localhost:8000/api/v1/reviews/<report_id>/reject \
 
 证据文件：`docs/reproduce-output/12-park02-morning.json`、`13-...noon.json`、
 `14-...night.json`、`15-park03-short-baseline.json`；完整请求/响应日志
-`docs/reproduce-output/reproduce.run.log`（2203 行）。
+`docs/reproduce-output/reproduce.run.log`。
+
+### 5.7 旧改报复议 → 复议通过 → 退回新改报（本版新增，一键可重放）
+
+一键脚本：`bash scripts/reproduce_reconsideration.sh`（同样先 `load-demo` 重置，
+任意重复运行结果一致；20 个响应原样存入 `docs/reconsideration-output/`，
+HTTP 状态码存同名 `.status`，末尾 `scripts/verify_reconsideration.py` 实测
+**88 项断言全部 PASS**）。
+
+场景仍用 PARK-01 主线 `2026-11-18` 10:00 小时（基准均值 100；补报 11 点 85 后
+主线净削减 43）。完整数字链（每次核算均为同一快照口径）：
+
+| 步骤 | 请求 | 关键结果 |
+| --- | --- | --- |
+| 1 | 旧改报 `POST /corrections` h10 `70→60`（R_OLD），再 `POST /reviews/{R_OLD}/reject` | 旧结论“退回”；h10 还原 70；核算净 **43**（`04/05`） |
+| 2 | `POST /reconsiderations {report_id: R_OLD}` 凭原报告号发起复议 | 案件 `RC-…` open，`current_round=1`，`origin_state=rejected`（`06`） |
+| 3 | 复议期间 `POST /corrections` 同小时新改报 h10 `→65`（R_NEW，pending） | **201 受理**；规则选最新合格笔 R_NEW；h10=65，净 **48**（`07/08`） |
+| 4 | `POST /reconsiderations/{case}/rounds` 开第二轮 | `current_round=2`；第 1 轮 `superseded`（`09`） |
+| 5 | 旧轮迟到决定 `POST .../decisions {round_no:1, decision:approve}` | **HTTP 409** `error.details.reason=stale_round`（submitted=1/current=2）；案件仍 open、无决定（`10.status=409`） |
+| 6 | 决定不带 `round_no` | **HTTP 422** 统一校验信封（`11.status=422`） |
+| 7 | `POST .../decisions {round_no:2, decision:approve}` | 案件 decided；R_OLD 翻 `review_state=approved/recon_state=approved`；决定与读数同事务返回——此刻最新合格仍是更新的待复核 R_NEW=65（决定快照 `applied_*=R_NEW/65`）（`12/13`） |
+| 8 | `POST /reviews/{R_NEW}/reject` 退回新改报 | R_NEW=rejected 退出集合；退回按统一规则重算 → 选中已复议通过的 R_OLD=**60**（`14`） |
+| 9 | `GET .../accounting` 终态 | 削峰 `(100−60)+(120−85)=75`；反弹 `10+12=22`；净 **53**；h10 `effective_report_id=R_OLD`，候选链顺序 `[种子初报70, R_OLD60, R_NEW65]`，仅 R_OLD 被规则选中（`15`） |
+| 10 | `GET /readings?...h10`、`GET /reports/{R_OLD}/reconsiderations`、`GET /reconsiderations`、`GET /reports?hour=...` | 读数 h10=60/源 R_OLD/state approved；案件两轮 `[(1,superseded),(2,decided)]`、决定 `[(2,approve)]`；流水三笔终态 `none/approved/rejected`（`16–19`） |
+
+```bash
+# 关键请求（ID 用上一步响应中的 report_id / case_id 替换；脚本已自动提取）
+curl -s -X POST localhost:8000/api/v1/reconsiderations \
+  -H 'Content-Type: application/json' \
+  -d '{"report_id":"<R_OLD>","initiated_by":"reviewer-chen","reason":"原退回判定有误"}'
+curl -s -X POST localhost:8000/api/v1/reconsiderations/<CASE_ID>/rounds \
+  -H 'Content-Type: application/json' -d '{"opened_by":"reviewer-chen"}'
+# 旧轮决定迟到 -> 409，不能结案
+curl -s -X POST localhost:8000/api/v1/reconsiderations/<CASE_ID>/decisions \
+  -H 'Content-Type: application/json' \
+  -d '{"round_no":1,"decision":"approve"}'
+# 本轮编号 2 -> 复议通过
+curl -s -X POST localhost:8000/api/v1/reconsiderations/<CASE_ID>/decisions \
+  -H 'Content-Type: application/json' \
+  -d '{"round_no":2,"decision":"approve","decided_by":"reviewer-chen"}'
+# 随后退回复议期间提交的新改报 -> 按规则落到复议翻案的旧改报 60 -> 净 53
+curl -s -X POST localhost:8000/api/v1/reviews/<R_NEW>/reject \
+  -H 'Content-Type: application/json' -d '{"reviewed_by":"reviewer-zhou"}'
+```
+
+另有独立 pytest 覆盖反向翻案（**已通过**旧改报被复议驳回：12 点 105 撤销回 100，
+净 38 → 43）、服务层完整状态链取数顺序、注入故障的事务回滚与别名路由。
 
 ---
 
@@ -370,8 +513,18 @@ curl -s -X POST http://localhost:8000/api/v1/reviews/<report_id>/reject \
 | POST | `/corrections` | 对已有小时提更正（生成 pending 改报并临时生效；缺小时 409；有待复核 409） |
 | POST | `/reviews/{report_id}/approve` | 复核通过 |
 | POST | `/reviews/{report_id}/reject` | 复核退回（还原原数据），body 可带 `reason` |
-| GET | `/reports?site_id=&hour=&state=` | 报数流水（`state=none/pending/approved/rejected`） |
+| GET | `/reports?site_id=&hour=&state=` | 报数流水（`state=none/pending/approved/rejected`；含 `recon_*` 复议留痕字段） |
 | GET | `/reviews?state=pending&site_id=` | 待复核改报列表 |
+| POST | `/reconsiderations` | **凭原报告号发起复议** `{report_id, initiated_by?, reason?}`（201；仅 approved/rejected 改报） |
+| GET | `/reconsiderations?report_id=&site_id=&status=open\|decided&hour=&limit=` | 复议案件列表（含每案 rounds/decisions） |
+| GET | `/reconsiderations/{case_id}` | 复议案件详情：当前本轮编号、全部轮次、历次决定、原报告快照 |
+| POST | `/reconsiderations/{case_id}/rounds` | 开启新一轮 `{opened_by?, reason?}`，返回新 `round_no`；未决旧轮置 superseded（201） |
+| POST | `/reconsiderations/{case_id}/decisions` | **提交复议决定** `{round_no(必带), decision: approve\|reject, decided_by?, note?}`；旧轮/错轮 409 `stale_round`，缺编号 422 |
+| POST | `/reconsiderations/{case_id}/decide` | 同上的同义别名（接受 `round_number/round`、`outcome/result`、`approved/rejected` 别名） |
+| POST | `/reconsiderations/{case_id}/approve` | 复议通过快捷入口，body 仍须带 `round_no`（支持 `round_number` 等别名） |
+| POST | `/reconsiderations/{case_id}/reject` | 复议驳回快捷入口，body 仍须带 `round_no` |
+| GET | `/reports/{report_id}/reconsiderations` | 凭原报告号查全部复议案件/轮次/决定 |
+| POST | `/reports/{report_id}/reconsiderations` | 路径式发起复议（body `{initiated_by?, reason?}`，原报告号在路径中；201） |
 | GET | `/sites/{site_id}/activities/{activity_id}/accounting` | **主核算接口**（落库 run） |
 | GET | `/accounting?site_id=&activity_id=` | 同上，查询参数形式 |
 | GET | `/sites/{site_id}/accounting` | 按场汇总全部活动（不落库） |
@@ -403,17 +556,44 @@ reading_reports(report_id PK, site_id FK, hour(UTC键), kwh≥0,
                 review_state[none|pending|approved|rejected],
                 prev_report_id FK→reading_reports,
                 submitted_by, note, submitted_at,
-                reviewed_by, reviewed_at, review_note)
+                reviewed_by, reviewed_at, review_note,
+                recon_state[none|approved|rejected] DEFAULT 'none',
+                recon_case_id, recon_round_id, recon_decision_id,
+                recon_decided_by, recon_decided_at, recon_note)  -- 复议留痕
 hourly_readings((site_id,hour) PK, kwh,
                 effective_report_id FK→reading_reports ON DELETE CASCADE,
-                version, updated_at)        -- 每小时当前已提交生效值
+                version, updated_at)        -- 每小时按统一取数规则选定的当前生效值
+reconsideration_cases(case_id PK,
+                origin_report_id FK→reading_reports ON DELETE CASCADE(原报告号),
+                site_id, hour,
+                status[open|decided], current_round≥1,
+                origin_state[approved|rejected](发起时旧结论快照),
+                initiated_by, reason, initiated_at,
+                decided_at, final_decision[approve|reject], created_at)
+reconsideration_rounds(round_id PK,
+                case_id FK→reconsideration_cases ON DELETE CASCADE,
+                round_no≥1, UNIQUE(case_id,round_no),
+                status[open|decided|superseded],
+                opened_by, reason, opened_at, decided_at)
+reconsideration_decisions(decision_id PK,
+                case_id FK→reconsideration_cases ON DELETE CASCADE,
+                round_id FK→reconsideration_rounds,
+                round_no, decision[approve|reject],
+                decided_by, note, submitted_at,
+                applied_effective_report_id FK→reading_reports, applied_kwh)
+                -- 只追加；applied_* 记录决定提交瞬间与复议状态一同生效的读数快照
 accounting_runs(run_id PK AUTOINCREMENT, site_id, activity_id, status,
                 snapshot_hash, data_revision, request_json, result_json, created_at)
 meta(key PK, value)                        -- dataset_revision
 ```
 
+旧库升级：`init_db` 对 `reading_reports` 做 additive `ALTER TABLE ADD COLUMN`
+（复议列），新表由 `CREATE TABLE IF NOT EXISTS` 建立；启动时
+`reconcile_all_effective_readings` 按统一取数规则对齐 `hourly_readings`。
+已用“旧 schema 库 → 迁移 → 发起复议并结案”的临时自检实跑通过。
+
 并发：写入使用 `BEGIN IMMEDIATE` 串行化“校验+写入”；SQLite WAL + `busy_timeout=30s`；
-外键开启。
+外键开启。复议决定的轮次校验与状态/读数落库在同一立即写事务内，天然原子。
 
 ---
 
@@ -421,42 +601,67 @@ meta(key PK, value)                        -- dataset_revision
 
 ```bash
 $ .venv/bin/python -m pytest tests/ -q
-19 passed, 1 warning in 1.02s
+26 passed, 1 warning in ~2.3s
 ```
 
-覆盖：UTC 整点解析与非法输入；恢复期四种截断（满 2h / 下一场 / 相邻零时长 / 日界，
+- 基线 19 个用例（`test_time_windows.py` 8、`test_accounting_service.py` 4、
+  `test_api_workflow.py` 7）全部保持通过；
+- 新增 `tests/test_reconsideration.py` 7 个用例：复议全链 + 轮次 fencing + 统一
+  取数顺序（HTTP 全链路）、两种旧结论可复议与各类 409/404/422、已通过旧改报被
+  复议驳回的反向翻案（净 38→43）、服务层完整状态链选择、注入故障的事务回滚与
+  原状态供数、服务层 fencing、路径式发起与 `/decide` 别名。
+
+覆盖（基线）：UTC 整点解析与非法输入；恢复期四种截断（满 2h / 下一场 / 相邻零时长 / 日界，
 含跨午夜）；基准日五规则（周末、当日有活动、齐报、最近五个、扫描计数）；
 带负项的反弹符号约定与快照哈希稳定性；活动重叠 409 与首尾相接放行；
 补报前后 HTTP 全链路数字；更正 pending→退回还原→再更正通过；
 PARK-02 三种截断与 PARK-03 基准不足；批量原子性；补报/复核跨场地交错；
 核算 run 落库与回放；校验/404/409 信封。完整 verbose 日志：
-`docs/reproduce-output/pytest.log`。
+`docs/reproduce-output/pytest.log` 与 `docs/reconsideration-output/pytest-full.log`。
 
 ```bash
 $ bash scripts/reproduce.sh
 ... 断言通过 38 项；失败 0 项。 ✅ 全部关键数字与状态符合预期。
+
+$ bash scripts/reproduce_reconsideration.sh
+... 复议走查断言通过 88 项；失败 0 项。
+  ✅ 复议轮次 fencing 与统一取数规则全部符合预期。
 ```
 
-另有 `docker compose config` 校验退出码 0（证据
-`docs/reproduce-output/docker-compose-config.yml`），全部 Python 文件
-`compileall` 通过，服务 `/docs` 与 `/openapi.json` 正常（19 路径）。
+本会话对最终代码的真实试跑（Python 3.11.2 + 与 `requirements.txt` 同一组 pinned
+依赖的 venv，uvicorn 127.0.0.1:8000）：两个走查脚本退出码均为 0；服务端日志中
+`Traceback`/5xx 计数为 **0**，全部 4xx 只有复议演示刻意触发的 1 次 409（旧轮迟到）
+与 1 次 422（缺本轮编号）；`GET /openapi.json` 实测 **27 个路径模板 / 33 个操作**，
+`/docs` HTTP 200（规格存 `docs/reconsideration-output/openapi.json`，服务日志存
+`docs/reconsideration-output/server-uvicorn.log`）。另用临时旧 schema 库实跑了
+迁移 + 复议链路自检（`/tmp/mig-check/migration_check.py`，输出 `MIGRATION CHECK PASSED`）。
 
-交付核对清单与环境限制见 **[`DELIVERY.md`](DELIVERY.md)**。
+`docker-compose.yml` 已用 PyYAML 解析校验且结构与原交付一致（本环境仍无
+docker/containerd 可执行文件与 socket，无法实际 `docker compose up`；见
+`DELIVERY.md` 与第 9 节限制）。交付核对清单与环境限制见 **[`DELIVERY.md`](DELIVERY.md)**。
 
 ---
 
 ## 9. 已知边界 / 未完成项
 
-1. **本环境无 Docker 守护进程**，未实际 `docker build`/`compose up` 镜像；
-   已用 compose 配置校验 + 同版本依赖本地 uvicorn 全量试跑替代验证。在有 Docker
-   的环境执行 `docker compose up -d --build` 即可（Dockerfile 仅用官方 slim 镜像
-   与 pinned wheels，无系统依赖）。
+1. **本环境无 Docker CLI/守护进程/socket**，未实际 `docker build`/`compose up` 镜像；
+   已用 Compose YAML 解析校验 + 同版本 Python 3.11 与同一组 pinned 依赖在 venv 中
+   真实启动 uvicorn，跑通 26 项 pytest 与两个 API 走查（38 + 88 项断言）替代验证。
+   本次复议增量未新增任何第三方依赖，Dockerfile/Compose 无需变更；在有 Docker 的
+   环境执行 `docker compose up -d --build` 应可直接启动（Dockerfile 仅用官方 slim
+   镜像与 pinned wheels，无系统依赖）。
 2. 时间/工作日固定按 **UTC 日历**口径（任务明确数据为 UTC）；未实现站点级本地时区。
 3. 未做认证/多租户/权限；接口面向内网核算工具与脚本。
 4. 未提供前端页面（提供 Swagger UI 与 curl 脚本作为交互界面）。
 5. 反弹口径采用逐小时 `实测−基准` 带符号累计；若业务要求逐小时 `max(0, …)` 钳零，
    调整 `service.py` 中 `rebound_kwh` 一行求和即可（已同时输出毛额字段便于切换）。
-6. 更正采用“提交即临时生效、退回还原”的状态机；若要求“复核通过才生效”，
-   调整 `submit_correction`/`review_report` 的指针更新时机（见 2.7）。
+6. 普通更正仍采用“提交即临时生效、复核退回按统一规则重算”的状态机；若要求
+   “复核通过前更正一律不生效”，从 `service.ELIGIBLE_REPORT_WHERE` 的合格集合中
+   去掉 `correction + pending` 即可（复议翻案走 approved 不受影响），其余流程不变。
 7. 基准日回溯上限 400 个日历日（可由 `BASELINE_LOOKBACK_DAYS` 调整）；极端缺数
    场景会扫描到上限并报基准不足，而非无限回溯。
+8. 复议轮次为“单案件串行轮次”模型：同一案件的新一轮会把未决旧轮置为
+   `superseded`，迟到旧轮决定一律拒绝；当前实现不支持同一案件上两个并发 open 轮
+   （业务上轮次本就应串行）。复议决定的结论词汇固定为 `approve`（支持旧改报，
+   翻为 approved）/`reject`（不支持，翻为 rejected）；未实现复议本身的多级审批
+   权限与通知，认证/多租户仍缺（见第 3 条）。

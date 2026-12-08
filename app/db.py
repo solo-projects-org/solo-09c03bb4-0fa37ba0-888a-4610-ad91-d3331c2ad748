@@ -55,12 +55,75 @@ CREATE TABLE IF NOT EXISTS reading_reports (
     submitted_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     reviewed_by         TEXT,
     reviewed_at         TEXT,
-    review_note         TEXT
+    review_note         TEXT,
+    -- 复议留痕：该改报最近一次复议结论（none/approved/rejected）及对应案件/轮次/决定。
+    -- 复议决定生效时会同时把 review_state 翻转为复议结论，使“按报送顺序取最新合格一笔”
+    -- 的取数规则无需特殊分支即可覆盖复议通过/驳回的旧改报。
+    recon_state         TEXT NOT NULL DEFAULT 'none' CHECK (recon_state IN ('none','approved','rejected')),
+    recon_case_id       TEXT,
+    recon_round_id      TEXT,
+    recon_decision_id   TEXT,
+    recon_decided_by    TEXT,
+    recon_decided_at    TEXT,
+    recon_note          TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_reports_site_hour
     ON reading_reports(site_id, hour, submitted_at);
 CREATE INDEX IF NOT EXISTS idx_reports_review
     ON reading_reports(review_state, submitted_at);
+
+-- 复议案件：复核员凭“原报告号”（一笔已通过/已退回的旧改报）发起。
+-- 一个案件可含多个轮次（本轮编号 round_no）；只有案件当前轮次上的决定能结案，
+-- 旧轮次迟到的决定一律 409 且不产生任何状态/读数变更。
+CREATE TABLE IF NOT EXISTS reconsideration_cases (
+    case_id             TEXT PRIMARY KEY,
+    origin_report_id    TEXT NOT NULL REFERENCES reading_reports(report_id) ON DELETE CASCADE,
+    site_id             TEXT NOT NULL,
+    hour                TEXT NOT NULL,
+    status              TEXT NOT NULL CHECK (status IN ('open','decided')),
+    current_round       INTEGER NOT NULL DEFAULT 1 CHECK (current_round >= 1),
+    origin_state        TEXT NOT NULL CHECK (origin_state IN ('approved','rejected')),
+    initiated_by        TEXT NOT NULL DEFAULT '',
+    reason              TEXT NOT NULL DEFAULT '',
+    initiated_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    decided_at          TEXT,
+    final_decision      TEXT CHECK (final_decision IN ('approve','reject')),
+    created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+CREATE INDEX IF NOT EXISTS idx_recon_cases_origin
+    ON reconsideration_cases(origin_report_id);
+CREATE INDEX IF NOT EXISTS idx_recon_cases_site
+    ON reconsideration_cases(site_id, status, initiated_at);
+
+CREATE TABLE IF NOT EXISTS reconsideration_rounds (
+    round_id    TEXT PRIMARY KEY,
+    case_id     TEXT NOT NULL REFERENCES reconsideration_cases(case_id) ON DELETE CASCADE,
+    round_no    INTEGER NOT NULL CHECK (round_no >= 1),
+    status      TEXT NOT NULL CHECK (status IN ('open','decided','superseded')),
+    opened_by   TEXT NOT NULL DEFAULT '',
+    reason      TEXT NOT NULL DEFAULT '',
+    opened_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    decided_at  TEXT,
+    UNIQUE (case_id, round_no)
+);
+CREATE INDEX IF NOT EXISTS idx_recon_rounds_case
+    ON reconsideration_rounds(case_id, round_no);
+
+-- 历次复议决定（只追加）：每次有效决定一行，携带提交时的本轮编号与生效读数快照。
+CREATE TABLE IF NOT EXISTS reconsideration_decisions (
+    decision_id                   TEXT PRIMARY KEY,
+    case_id                       TEXT NOT NULL REFERENCES reconsideration_cases(case_id) ON DELETE CASCADE,
+    round_id                      TEXT NOT NULL REFERENCES reconsideration_rounds(round_id),
+    round_no                      INTEGER NOT NULL,
+    decision                      TEXT NOT NULL CHECK (decision IN ('approve','reject')),
+    decided_by                    TEXT NOT NULL DEFAULT '',
+    note                          TEXT NOT NULL DEFAULT '',
+    submitted_at                  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    applied_effective_report_id   TEXT REFERENCES reading_reports(report_id),
+    applied_kwh                   REAL
+);
+CREATE INDEX IF NOT EXISTS idx_recon_decisions_case
+    ON reconsideration_decisions(case_id, submitted_at);
 
 CREATE TABLE IF NOT EXISTS hourly_readings (
     site_id             TEXT NOT NULL REFERENCES sites(site_id) ON DELETE CASCADE,
@@ -106,9 +169,27 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """对旧版库做 additive 迁移（新表由 SCHEMA 的 IF NOT EXISTS 自动创建）。"""
+    report_cols = {r["name"] for r in conn.execute("PRAGMA table_info(reading_reports)")}
+    recon_columns = {
+        "recon_state": "TEXT NOT NULL DEFAULT 'none'",
+        "recon_case_id": "TEXT",
+        "recon_round_id": "TEXT",
+        "recon_decision_id": "TEXT",
+        "recon_decided_by": "TEXT",
+        "recon_decided_at": "TEXT",
+        "recon_note": "TEXT",
+    }
+    for name, ddl in recon_columns.items():
+        if name not in report_cols:
+            conn.execute(f"ALTER TABLE reading_reports ADD COLUMN {name} {ddl}")
+
+
 def init_db(conn: sqlite3.Connection) -> None:
-    """建表并开启 WAL（持久化库时）。"""
+    """建表、迁移并开启 WAL（持久化库时）。"""
     conn.executescript(SCHEMA)
+    _migrate(conn)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
     except sqlite3.DatabaseError:

@@ -23,6 +23,12 @@ from .schemas import (
     ActivityCreate,
     BulkReadingCreate,
     CorrectionCreate,
+    ReconsiderationApproveAction,
+    ReconsiderationCreate,
+    ReconsiderationDecisionCreate,
+    ReconsiderationRejectAction,
+    ReconsiderationRoundCreate,
+    ReconsiderationStart,
     ReadingCreate,
     ReviewAction,
     SiteCreate,
@@ -36,6 +42,8 @@ async def lifespan(app: FastAPI):
     conn = connect()
     try:
         init_db(conn)
+        # 启动时按统一取数规则对齐生效读数指针（幂等自愈，兼容旧库）。
+        service.reconcile_all_effective_readings(conn)
     finally:
         conn.close()
     yield
@@ -268,6 +276,164 @@ def list_reviews(
     conn: sqlite3.Connection = Depends(get_db),
 ) -> dict[str, Any]:
     return {"reviews": service.list_reports(conn, site_id=site_id, state=state)}
+
+
+# --------------------------------------------------------------------------- #
+# 复议：旧改报重新审理（凭原报告号发起；决定须带本轮编号，旧轮迟到不能结案）
+# --------------------------------------------------------------------------- #
+
+@app.post(f"{API_PREFIX}/reconsiderations", tags=["reconsiderations"], status_code=201)
+def create_reconsideration(
+    body: ReconsiderationCreate, conn: sqlite3.Connection = Depends(get_db)
+) -> dict[str, Any]:
+    """凭原报告号对已通过/已退回的旧改报发起复议（创建案件与第 1 轮）。"""
+    return service.initiate_reconsideration(
+        conn,
+        report_id=body.report_id,
+        initiated_by=body.initiated_by,
+        reason=body.reason,
+    )
+
+
+@app.get(f"{API_PREFIX}/reconsiderations", tags=["reconsiderations"])
+def list_reconsiderations(
+    report_id: Optional[str] = None,
+    site_id: Optional[str] = None,
+    status: Optional[str] = Query(None, pattern="^(open|decided)$"),
+    hour: Optional[str] = None,
+    limit: int = Query(200, ge=1, le=1000),
+    conn: sqlite3.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    from .timeutil import parse_hour
+
+    hour_key = parse_hour(hour) if hour else None
+    return {
+        "reconsiderations": service.list_reconsideration_cases(
+            conn,
+            report_id=report_id,
+            site_id=site_id,
+            status=status,
+            hour=hour_key,
+            limit=limit,
+        )
+    }
+
+
+@app.get(f"{API_PREFIX}/reconsiderations/{{case_id}}", tags=["reconsiderations"])
+def get_reconsideration(
+    case_id: str, conn: sqlite3.Connection = Depends(get_db)
+) -> dict[str, Any]:
+    """复议案件详情：当前轮次、全部轮次与历次决定（可查）。"""
+    return service.get_reconsideration_case(conn, case_id)
+
+
+@app.post(
+    f"{API_PREFIX}/reconsiderations/{{case_id}}/rounds",
+    tags=["reconsiderations"],
+    status_code=201,
+)
+def create_recon_round(
+    case_id: str, body: ReconsiderationRoundCreate, conn: sqlite3.Connection = Depends(get_db)
+) -> dict[str, Any]:
+    """开启新一轮复议并返回新的本轮编号；未决旧轮置为 superseded。"""
+    return service.open_recon_round(
+        conn, case_id, opened_by=body.opened_by, reason=body.reason
+    )
+
+
+@app.post(f"{API_PREFIX}/reconsiderations/{{case_id}}/decisions", tags=["reconsiderations"])
+def submit_recon_decision(
+    case_id: str,
+    body: ReconsiderationDecisionCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """提交复议决定（必须带本轮编号 round_no；旧轮编号 409 且不能结案）。"""
+    return service.submit_recon_decision(
+        conn,
+        case_id,
+        round_no=body.round_no,
+        decision=body.normalized_decision(),
+        decided_by=body.decided_by,
+        note=body.note,
+    )
+
+
+@app.post(f"{API_PREFIX}/reconsiderations/{{case_id}}/decide", tags=["reconsiderations"])
+def decide_reconsideration(
+    case_id: str,
+    body: ReconsiderationDecisionCreate,
+    conn: sqlite3.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """``/decisions`` 的同义别名（提交复议决定，同样强制本轮编号 fencing）。"""
+    return service.submit_recon_decision(
+        conn,
+        case_id,
+        round_no=body.round_no,
+        decision=body.normalized_decision(),
+        decided_by=body.decided_by,
+        note=body.note,
+    )
+
+
+@app.post(f"{API_PREFIX}/reconsiderations/{{case_id}}/approve", tags=["reconsiderations"])
+def approve_reconsideration(
+    case_id: str,
+    body: ReconsiderationApproveAction,
+    conn: sqlite3.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """复议通过快捷入口：支持旧改报，其状态翻为已通过并按取数规则生效。"""
+    return service.submit_recon_decision(
+        conn,
+        case_id,
+        round_no=body.round_no,
+        decision="approve",
+        decided_by=body.decided_by,
+        note=body.note,
+    )
+
+
+@app.post(f"{API_PREFIX}/reconsiderations/{{case_id}}/reject", tags=["reconsiderations"])
+def reject_reconsideration(
+    case_id: str,
+    body: ReconsiderationRejectAction,
+    conn: sqlite3.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """复议驳回快捷入口：不支持旧改报，其状态翻为退回并退出合格取数集合。"""
+    return service.submit_recon_decision(
+        conn,
+        case_id,
+        round_no=body.round_no,
+        decision="reject",
+        decided_by=body.decided_by,
+        note=body.note,
+    )
+
+
+@app.get(f"{API_PREFIX}/reports/{{report_id}}/reconsiderations", tags=["reconsiderations"])
+def list_report_reconsiderations(
+    report_id: str, conn: sqlite3.Connection = Depends(get_db)
+) -> dict[str, Any]:
+    """凭原报告号查该旧改报的全部复议案件、轮次与历次决定。"""
+    return service.list_reconsiderations_for_report(conn, report_id)
+
+
+@app.post(
+    f"{API_PREFIX}/reports/{{report_id}}/reconsiderations",
+    tags=["reconsiderations"],
+    status_code=201,
+)
+def create_report_reconsideration(
+    report_id: str,
+    body: ReconsiderationStart,
+    conn: sqlite3.Connection = Depends(get_db),
+) -> dict[str, Any]:
+    """路径式发起复议：直接以原报告号定位旧改报（body 可带发起人/理由）。"""
+    return service.initiate_reconsideration(
+        conn,
+        report_id=report_id,
+        initiated_by=body.initiated_by,
+        reason=body.reason,
+    )
 
 
 # --------------------------------------------------------------------------- #

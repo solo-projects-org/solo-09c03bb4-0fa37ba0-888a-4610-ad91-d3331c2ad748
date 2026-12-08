@@ -123,6 +123,28 @@ def load_demo(conn: sqlite3.Connection) -> dict[str, Any]:
         conn.execute(
             f"DELETE FROM accounting_runs WHERE site_id IN ({placeholders})", ids
         )
+        # 复议流水先于 reading_reports 清理（案件/轮次/决定均引用报数报告）。
+        conn.execute(
+            f"""
+            DELETE FROM reconsideration_decisions
+             WHERE case_id IN (
+                 SELECT case_id FROM reconsideration_cases WHERE site_id IN ({placeholders})
+             )
+            """,
+            ids,
+        )
+        conn.execute(
+            f"""
+            DELETE FROM reconsideration_rounds
+             WHERE case_id IN (
+                 SELECT case_id FROM reconsideration_cases WHERE site_id IN ({placeholders})
+             )
+            """,
+            ids,
+        )
+        conn.execute(
+            f"DELETE FROM reconsideration_cases WHERE site_id IN ({placeholders})", ids
+        )
         conn.execute(
             "DELETE FROM hourly_readings WHERE site_id IN (%s)" % placeholders, ids
         )

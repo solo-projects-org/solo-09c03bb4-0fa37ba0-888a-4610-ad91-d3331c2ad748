@@ -87,7 +87,132 @@ def report_dict(row: sqlite3.Row) -> dict[str, Any]:
         "reviewed_by": row["reviewed_by"],
         "reviewed_at": row["reviewed_at"],
         "review_note": row["review_note"],
+        "recon_state": row["recon_state"] if "recon_state" in row.keys() else "none",
+        "recon_case_id": row["recon_case_id"] if "recon_case_id" in row.keys() else None,
+        "recon_round_id": row["recon_round_id"] if "recon_round_id" in row.keys() else None,
+        "recon_decision_id": row["recon_decision_id"] if "recon_decision_id" in row.keys() else None,
+        "recon_decided_by": row["recon_decided_by"] if "recon_decided_by" in row.keys() else None,
+        "recon_decided_at": row["recon_decided_at"] if "recon_decided_at" in row.keys() else None,
+        "recon_note": row["recon_note"] if "recon_note" in row.keys() else None,
     }
+
+
+# --------------------------------------------------------------------------- #
+# 统一取数规则：按最初报送顺序取最新一笔合格报告
+# --------------------------------------------------------------------------- #
+#
+# 合格集合（任务口径）：初报(initial)、补报(supplement)、普通待复核改报
+# (correction + pending)、已通过的改报(correction + approved)。
+# 已退回(rejected)的改报、以及非 correction 的其它状态不存在（initial/supplement
+# 恒为 none）。排序以“最初报送顺序”为准：submitted_at 之后用隐式 rowid 做
+# 同一毫秒内的确定性 tie-break，取顺序中的最后一笔（最新）。
+ELIGIBLE_REPORT_WHERE = (
+    "(report_kind IN ('initial','supplement') "
+    "OR (report_kind = 'correction' AND review_state IN ('pending','approved')))"
+)
+
+
+def list_reports_for_hour_ordered(
+    conn: sqlite3.Connection, site_id: str, hour: str
+) -> list[sqlite3.Row]:
+    """该小时全部报数流水，按最初报送顺序（最早在前）返回。"""
+    return conn.execute(
+        f"""
+        SELECT * FROM reading_reports
+         WHERE site_id=? AND hour=?
+         ORDER BY submitted_at ASC, rowid ASC
+        """,
+        (site_id, hour),
+    ).fetchall()
+
+
+def select_effective_report_row(
+    conn: sqlite3.Connection, site_id: str, hour: str
+) -> Optional[sqlite3.Row]:
+    """按统一取数规则返回该小时当前应生效的那笔报告（最新一笔合格报告）。"""
+    return conn.execute(
+        f"""
+        SELECT * FROM reading_reports
+         WHERE site_id=? AND hour=? AND {ELIGIBLE_REPORT_WHERE}
+         ORDER BY submitted_at DESC, rowid DESC
+         LIMIT 1
+        """,
+        (site_id, hour),
+    ).fetchone()
+
+
+def recompute_effective_reading(
+    conn: sqlite3.Connection, site_id: str, hour: str
+) -> Optional[sqlite3.Row]:
+    """按取数规则重建 ``hourly_readings`` 中该小时的生效指针（必须在写事务内调用）。
+
+    指针指向的报告变化时 version+1；指针未变则只返回当前行。任何报数/复核/复议
+    状态变更后都经由本函数落生效值，保证“读数查询、核算、退回取数”同一条规则。
+    """
+    selected = select_effective_report_row(conn, site_id, hour)
+    existing = conn.execute(
+        "SELECT * FROM hourly_readings WHERE site_id=? AND hour=?", (site_id, hour)
+    ).fetchone()
+    if selected is None:
+        if existing is not None:
+            conn.execute(
+                "DELETE FROM hourly_readings WHERE site_id=? AND hour=?", (site_id, hour)
+            )
+        return None
+    if existing is None:
+        return conn.execute(
+            """
+            INSERT INTO hourly_readings(site_id, hour, kwh, effective_report_id, version)
+            VALUES (?, ?, ?, ?, 1)
+            RETURNING *
+            """,
+            (site_id, hour, selected["kwh"], selected["report_id"]),
+        ).fetchone()
+    if existing["effective_report_id"] != selected["report_id"]:
+        return conn.execute(
+            """
+            UPDATE hourly_readings
+               SET kwh=?, effective_report_id=?, version=version+1,
+                   updated_at=?
+             WHERE site_id=? AND hour=?
+            RETURNING *
+            """,
+            (
+                selected["kwh"],
+                selected["report_id"],
+                now_iso(),
+                site_id,
+                hour,
+            ),
+        ).fetchone()
+    # 指针未变；报告值不可变，仅回读。
+    return existing
+
+
+def reconcile_all_effective_readings(conn: sqlite3.Connection) -> int:
+    """启动自愈：对所有出现过报数的 (site, hour) 按规则重建生效指针。
+
+    返回处理的小时数。幂等；用于旧库升级或任何绕过服务层写入后的对齐。
+    """
+    keys = conn.execute(
+        "SELECT DISTINCT site_id, hour FROM reading_reports"
+    ).fetchall()
+    count = 0
+    with transaction(conn, immediate=True):
+        for key in keys:
+            recompute_effective_reading(conn, key["site_id"], key["hour"])
+            count += 1
+        conn.execute(
+            """
+            DELETE FROM hourly_readings
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM reading_reports rr
+                  WHERE rr.site_id = hourly_readings.site_id
+                    AND rr.hour = hourly_readings.hour
+             )
+            """
+        )
+    return count
 
 
 def ensure_site(conn: sqlite3.Connection, site_id: str) -> sqlite3.Row:
@@ -286,14 +411,7 @@ def submit_reading(
             submitted_by=submitted_by,
             note=note,
         )
-        reading = conn.execute(
-            """
-            INSERT INTO hourly_readings(site_id, hour, kwh, effective_report_id, version)
-            VALUES (?, ?, ?, ?, 1)
-            RETURNING *
-            """,
-            (site_id, hour, kwh, report["report_id"]),
-        ).fetchone()
+        reading = recompute_effective_reading(conn, site_id, hour)
         revision = bump_revision(conn)
         return {
             "ok": True,
@@ -340,13 +458,7 @@ def submit_readings_bulk(
                 submitted_by=str(item.get("submitted_by") or ""),
                 note=str(item.get("note") or ""),
             )
-            conn.execute(
-                """
-                INSERT INTO hourly_readings(site_id, hour, kwh, effective_report_id, version)
-                VALUES (?, ?, ?, ?, 1)
-                """,
-                (site_id, hour, kwh, report["report_id"]),
-            )
+            recompute_effective_reading(conn, site_id, hour)
             results.append({"hour": hour, "report_id": report["report_id"], "kwh": kwh})
         revision = bump_revision(conn)
     return {"ok": True, "data_revision": revision, "inserted": len(results), "items": results}
@@ -401,16 +513,8 @@ def submit_correction(
             submitted_by=submitted_by,
             note=note,
         )
-        reading = conn.execute(
-            """
-            UPDATE hourly_readings
-               SET kwh=?, effective_report_id=?, version=version+1,
-                   updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-             WHERE site_id=? AND hour=?
-            RETURNING *
-            """,
-            (kwh, report["report_id"], site_id, hour),
-        ).fetchone()
+        # 新待复核改报是该小时报送顺序中最新的合格报告 -> 规则选出的生效值即新值。
+        reading = recompute_effective_reading(conn, site_id, hour)
         revision = bump_revision(conn)
         return {
             "ok": True,
@@ -428,11 +532,13 @@ def review_report(
     reviewed_by: str = "",
     note: Optional[str] = None,
 ) -> dict[str, Any]:
-    """复核一笔改报。
+    """复核一笔普通（第一轮）改报。
 
-    - 通过：改报保持为生效值（状态 approved）。
-    - 退回：改报标记 rejected，并把该小时生效值还原为被替代的原报告，
-      之后核算继续按原数据出数。
+    - 通过：改报标记 approved，继续作为“已通过的改报”参与取数。
+    - 退回：改报标记 rejected（退出合格集合），随后按统一取数规则
+      （初报/补报/普通待复核/已通过改报中按最初报送顺序取最新一笔）
+      重建该小时生效读数；规则会自然落到链上最近的合格报告，而不是
+      机械还原 prev 指针——退回取数同样遵守这条规则。
     """
     with transaction(conn, immediate=True):
         report = conn.execute(
@@ -462,26 +568,12 @@ def review_report(
             (new_state, reviewed_by, review_note, report_id),
         )
 
-        if not approve:
-            prev = conn.execute(
-                "SELECT * FROM reading_reports WHERE report_id=?", (report["prev_report_id"],)
-            ).fetchone()
-            if prev is None:  # 理论上不会发生
-                raise ConflictError("改报对应的原报告缺失，无法还原原数据")
-            conn.execute(
-                """
-                UPDATE hourly_readings
-                   SET kwh=?, effective_report_id=?, version=version+1,
-                       updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                 WHERE site_id=? AND hour=?
-                """,
-                (prev["kwh"], prev["report_id"], report["site_id"], report["hour"]),
-            )
-
-        reading = conn.execute(
-            "SELECT * FROM hourly_readings WHERE site_id=? AND hour=?",
-            (report["site_id"], report["hour"]),
-        ).fetchone()
+        # 无论通过还是退回，都用统一取数规则重建生效指针：
+        # 通过时指针本就指向该改报（提交时已临时生效），重建为 no-op；
+        # 退回时该改报被排除，指针落到报送顺序中最近的其它合格报告。
+        reading = recompute_effective_reading(
+            conn, report["site_id"], report["hour"]
+        )
         updated_report = conn.execute(
             "SELECT * FROM reading_reports WHERE report_id=?", (report_id,)
         ).fetchone()
@@ -544,9 +636,393 @@ def list_reports(
     if state:
         sql += " AND review_state=?"
         params.append(state)
-    sql += " ORDER BY submitted_at DESC, report_id DESC LIMIT ?"
+    sql += " ORDER BY submitted_at DESC, rowid DESC LIMIT ?"
     params.append(min(max(limit, 1), 2000))
     return [report_dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+# --------------------------------------------------------------------------- #
+# 复议：旧改报重新审理（案件 / 轮次 / 决定，轮次 fencing）
+# --------------------------------------------------------------------------- #
+
+def recon_round_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "round_id": row["round_id"],
+        "case_id": row["case_id"],
+        "round_no": row["round_no"],
+        "round_number": row["round_no"],  # 便于不同调用方取“本轮编号”
+        "status": row["status"],          # open | decided | superseded
+        "opened_by": row["opened_by"],
+        "reason": row["reason"],
+        "opened_at": row["opened_at"],
+        "decided_at": row["decided_at"],
+    }
+
+
+def recon_decision_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "decision_id": row["decision_id"],
+        "case_id": row["case_id"],
+        "round_id": row["round_id"],
+        "round_no": row["round_no"],
+        "decision": row["decision"],      # approve | reject
+        "decided_by": row["decided_by"],
+        "note": row["note"],
+        "submitted_at": row["submitted_at"],
+        "applied_effective_report_id": row["applied_effective_report_id"],
+        "applied_kwh": row["applied_kwh"],
+    }
+
+
+def recon_case_dict(
+    row: sqlite3.Row,
+    *,
+    rounds: Optional[list[sqlite3.Row]] = None,
+    decisions: Optional[list[sqlite3.Row]] = None,
+    origin: Optional[sqlite3.Row] = None,
+) -> dict[str, Any]:
+    rounds = list(rounds or [])
+    decisions = list(decisions or [])
+    return {
+        "case_id": row["case_id"],
+        "origin_report_id": row["origin_report_id"],  # 原报告号
+        "site_id": row["site_id"],
+        "hour": row["hour"],
+        "status": row["status"],                      # open | decided
+        "current_round": row["current_round"],        # 当前本轮编号
+        "current_round_no": row["current_round"],
+        "round_number": row["current_round"],
+        "origin_state": row["origin_state"],          # 发起时旧改报的原结论
+        "origin_decision": row["origin_state"],
+        "initiated_by": row["initiated_by"],
+        "reason": row["reason"],
+        "initiated_at": row["initiated_at"],
+        "decided_at": row["decided_at"],
+        "final_decision": row["final_decision"],
+        "round_count": len(rounds),
+        "decision_count": len(decisions),
+        "rounds": [recon_round_dict(r) for r in rounds],
+        "decisions": [recon_decision_dict(r) for r in decisions],
+        "origin_report": report_dict(origin) if origin is not None else None,
+    }
+
+
+def _load_recon_case_rows(conn: sqlite3.Connection, case_id: str) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM reconsideration_cases WHERE case_id=?", (case_id,)
+    ).fetchone()
+    if row is None:
+        raise NotFoundError("reconsideration_case", case_id)
+    return row
+
+
+def _assemble_recon_case(conn: sqlite3.Connection, case_row: sqlite3.Row) -> dict[str, Any]:
+    rounds = conn.execute(
+        "SELECT * FROM reconsideration_rounds WHERE case_id=? ORDER BY round_no ASC",
+        (case_row["case_id"],),
+    ).fetchall()
+    decisions = conn.execute(
+        "SELECT * FROM reconsideration_decisions WHERE case_id=? ORDER BY submitted_at ASC, decision_id ASC",
+        (case_row["case_id"],),
+    ).fetchall()
+    origin = conn.execute(
+        "SELECT * FROM reading_reports WHERE report_id=?",
+        (case_row["origin_report_id"],),
+    ).fetchone()
+    return recon_case_dict(case_row, rounds=rounds, decisions=decisions, origin=origin)
+
+
+def initiate_reconsideration(
+    conn: sqlite3.Connection,
+    *,
+    report_id: str,
+    initiated_by: str = "",
+    reason: str = "",
+) -> dict[str, Any]:
+    """凭原报告号对一笔旧改报发起复议，创建案件与第 1 轮（本轮编号=1）。
+
+    只有已通过(approved)或已退回(rejected)的更正改报可复议；仍在普通待复核
+    (pending) 的改报应走原复核接口；初报/补报不是改报，不可复议。
+    """
+    with transaction(conn, immediate=True):
+        origin = conn.execute(
+            "SELECT * FROM reading_reports WHERE report_id=?", (report_id,)
+        ).fetchone()
+        if origin is None:
+            raise NotFoundError("report", report_id)
+        if origin["report_kind"] != "correction":
+            raise ConflictError(
+                "只有改报（correction）才能发起复议；初报/补报无需复议",
+                {"report_id": report_id, "report_kind": origin["report_kind"]},
+            )
+        if origin["review_state"] not in ("approved", "rejected"):
+            raise ConflictError(
+                f"该改报当前为 {origin['review_state']} 状态：仅已通过/已退回的旧改报可复议；"
+                "待复核改报请先在普通复核流程中作出决定",
+                {
+                    "report_id": report_id,
+                    "review_state": origin["review_state"],
+                    "hint": "POST /api/v1/reviews/{report_id}/approve|reject",
+                },
+            )
+
+        case_id = new_id("RC")
+        round_id = new_id("RR")
+        conn.execute(
+            """
+            INSERT INTO reconsideration_cases
+                (case_id, origin_report_id, site_id, hour, status, current_round,
+                 origin_state, initiated_by, reason)
+            VALUES (?, ?, ?, ?, 'open', 1, ?, ?, ?)
+            """,
+            (
+                case_id,
+                report_id,
+                origin["site_id"],
+                origin["hour"],
+                origin["review_state"],
+                initiated_by,
+                reason,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO reconsideration_rounds
+                (round_id, case_id, round_no, status, opened_by, reason)
+            VALUES (?, ?, 1, 'open', ?, ?)
+            """,
+            (round_id, case_id, initiated_by, reason),
+        )
+        revision = bump_revision(conn)
+        case_row = _load_recon_case_rows(conn, case_id)
+        detail = _assemble_recon_case(conn, case_row)
+    return {
+        "ok": True,
+        "data_revision": revision,
+        "case_id": case_id,
+        "round_no": 1,
+        "round_id": round_id,
+        "reconsideration": detail,
+    }
+
+
+def open_recon_round(
+    conn: sqlite3.Connection,
+    case_id: str,
+    *,
+    opened_by: str = "",
+    reason: str = "",
+) -> dict[str, Any]:
+    """开启复议案件的新一轮，本轮编号 = 当前最大轮号 + 1。
+
+    此前仍 open 的轮次（典型：第 1 轮决定迟到）被置为 superseded；案件保持/回到
+    open。旧轮次上之后到达的决定会被轮次 fencing 拒绝。
+    """
+    with transaction(conn, immediate=True):
+        case = _load_recon_case_rows(conn, case_id)
+        next_no = int(
+            conn.execute(
+                "SELECT COALESCE(MAX(round_no), 0) AS m FROM reconsideration_rounds WHERE case_id=?",
+                (case_id,),
+            ).fetchone()["m"]
+        ) + 1
+        # 未决的旧轮次作废（已决定的轮次保留 decided 历史）。
+        conn.execute(
+            "UPDATE reconsideration_rounds SET status='superseded' "
+            "WHERE case_id=? AND status='open'",
+            (case_id,),
+        )
+        round_id = new_id("RR")
+        conn.execute(
+            """
+            INSERT INTO reconsideration_rounds
+                (round_id, case_id, round_no, status, opened_by, reason)
+            VALUES (?, ?, ?, 'open', ?, ?)
+            """,
+            (round_id, case_id, next_no, opened_by, reason),
+        )
+        conn.execute(
+            "UPDATE reconsideration_cases SET status='open', current_round=? WHERE case_id=?",
+            (next_no, case_id),
+        )
+        revision = bump_revision(conn)
+        case_row = _load_recon_case_rows(conn, case_id)
+        detail = _assemble_recon_case(conn, case_row)
+        round_row = conn.execute(
+            "SELECT * FROM reconsideration_rounds WHERE round_id=?", (round_id,)
+        ).fetchone()
+    return {
+        "ok": True,
+        "data_revision": revision,
+        "case_id": case_id,
+        "round_no": next_no,
+        "round_id": round_id,
+        "round": recon_round_dict(round_row),
+        "reconsideration": detail,
+    }
+
+
+def submit_recon_decision(
+    conn: sqlite3.Connection,
+    case_id: str,
+    *,
+    round_no: int,
+    decision: str,
+    decided_by: str = "",
+    note: str = "",
+) -> dict[str, Any]:
+    """提交复议决定（必须携带本轮编号）。
+
+    轮次 fencing：只有案件 ``current_round`` 且该轮状态为 open 时才接受；
+    旧轮/不存在轮/已决轮的提交一律 409，不写入任何决定、不结案、不动读数。
+
+    有效决定在**同一个立即写事务**内完成：追加决定流水 -> 轮次/案件结案 ->
+    翻转原改报的复核/复议状态 -> 按统一取数规则重算该小时生效读数 ->
+    全局版本 +1。任一步失败整体回滚，服务继续按原状态与原读数供数。
+    """
+    decision = "approve" if decision in ("approve", "approved") else "reject"
+    with transaction(conn, immediate=True):
+        case = _load_recon_case_rows(conn, case_id)
+
+        round_row = conn.execute(
+            "SELECT * FROM reconsideration_rounds WHERE case_id=? AND round_no=?",
+            (case_id, round_no),
+        ).fetchone()
+        if round_row is None or round_no != int(case["current_round"]) or round_row["status"] != "open":
+            current_round = int(case["current_round"])
+            raise ConflictError(
+                "复议轮次编号已过期或不匹配：旧轮次决定即使迟到也不能结案",
+                {
+                    "reason": "stale_round",
+                    "case_id": case_id,
+                    "submitted_round_no": round_no,
+                    "current_round": current_round,
+                    "round_status": round_row["status"] if round_row is not None else "missing",
+                    "hint": f"请使用本轮编号 round_no={current_round} 提交决定",
+                },
+            )
+
+        origin = conn.execute(
+            "SELECT * FROM reading_reports WHERE report_id=?",
+            (case["origin_report_id"],),
+        ).fetchone()
+        if origin is None:  # 外键保护下理论不可达
+            raise NotFoundError("report", case["origin_report_id"])
+
+        decision_id = new_id("RD")
+        conn.execute(
+            """
+            INSERT INTO reconsideration_decisions
+                (decision_id, case_id, round_id, round_no, decision, decided_by, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (decision_id, case_id, round_row["round_id"], round_no, decision, decided_by, note),
+        )
+
+        new_review_state = "approved" if decision == "approve" else "rejected"
+        conn.execute(
+            """
+            UPDATE reading_reports
+               SET review_state=?, recon_state=?, recon_case_id=?, recon_round_id=?,
+                   recon_decision_id=?, recon_decided_by=?,
+                   recon_decided_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), recon_note=?
+             WHERE report_id=?
+            """,
+            (
+                new_review_state,
+                new_review_state,
+                case_id,
+                round_row["round_id"],
+                decision_id,
+                decided_by,
+                note,
+                origin["report_id"],
+            ),
+        )
+
+        # 复议状态与生效读数一同提交：按统一规则重算（可能选中复议翻案的旧改报，
+        # 也可能仍被更新的待复核/已通过改报占据——规则对所有来源一视同仁）。
+        reading = recompute_effective_reading(conn, case["site_id"], case["hour"])
+
+        conn.execute(
+            "UPDATE reconsideration_rounds SET status='decided', "
+            "decided_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE round_id=?",
+            (round_row["round_id"],),
+        )
+        conn.execute(
+            "UPDATE reconsideration_cases SET status='decided', final_decision=?, "
+            "decided_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE case_id=?",
+            (decision, case_id),
+        )
+        if reading is not None:
+            conn.execute(
+                "UPDATE reconsideration_decisions SET applied_effective_report_id=?, applied_kwh=? "
+                "WHERE decision_id=?",
+                (reading["effective_report_id"], reading["kwh"], decision_id),
+            )
+
+        revision = bump_revision(conn)
+        decision_row = conn.execute(
+            "SELECT * FROM reconsideration_decisions WHERE decision_id=?", (decision_id,)
+        ).fetchone()
+        updated_origin = conn.execute(
+            "SELECT * FROM reading_reports WHERE report_id=?", (origin["report_id"],)
+        ).fetchone()
+        detail = _assemble_recon_case(conn, _load_recon_case_rows(conn, case_id))
+    return {
+        "ok": True,
+        "data_revision": revision,
+        "case_id": case_id,
+        "round_no": round_no,
+        "decision": recon_decision_dict(decision_row),
+        "reconsideration": detail,
+        "report": report_dict(updated_origin),
+        "reading": reading_dict(reading),
+    }
+
+
+def list_reconsideration_cases(
+    conn: sqlite3.Connection,
+    *,
+    report_id: Optional[str] = None,
+    site_id: Optional[str] = None,
+    status: Optional[str] = None,
+    hour: Optional[str] = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    sql = "SELECT * FROM reconsideration_cases WHERE 1=1"
+    params: list[Any] = []
+    if report_id:
+        sql += " AND origin_report_id=?"
+        params.append(report_id)
+    if site_id:
+        sql += " AND site_id=?"
+        params.append(site_id)
+    if status:
+        sql += " AND status=?"
+        params.append(status)
+    if hour:
+        sql += " AND hour=?"
+        params.append(hour)
+    sql += " ORDER BY initiated_at DESC, case_id DESC LIMIT ?"
+    params.append(min(max(limit, 1), 1000))
+    rows = conn.execute(sql, params).fetchall()
+    return [_assemble_recon_case(conn, r) for r in rows]
+
+
+def get_reconsideration_case(conn: sqlite3.Connection, case_id: str) -> dict[str, Any]:
+    return _assemble_recon_case(conn, _load_recon_case_rows(conn, case_id))
+
+
+def list_reconsiderations_for_report(conn: sqlite3.Connection, report_id: str) -> dict[str, Any]:
+    """凭原报告号查历次复议（全部案件、轮次与决定）。报告不存在 -> 404。"""
+    origin = conn.execute(
+        "SELECT * FROM reading_reports WHERE report_id=?", (report_id,)
+    ).fetchone()
+    if origin is None:
+        raise NotFoundError("report", report_id)
+    cases = list_reconsideration_cases(conn, report_id=report_id)
+    return {"report": report_dict(origin), "reconsiderations": cases}
 
 
 # --------------------------------------------------------------------------- #
@@ -718,6 +1194,22 @@ def compute_accounting(
             ).fetchall():
                 readings_map[r["hour"]] = r
 
+        # 活动/恢复小时的完整报数链（按最初报送顺序），用于在逐小时明细中
+        # 展示统一取数规则选出的是哪一笔；生效值仍取自 hourly_readings 快照
+        # （该表由所有写入事务经 recompute_effective_reading 按同一规则维护）。
+        candidates_map: dict[str, list[sqlite3.Row]] = {}
+        if window_hours:
+            wph = ",".join("?" for _ in window_hours)
+            for r in conn.execute(
+                f"""
+                SELECT * FROM reading_reports
+                 WHERE site_id=? AND hour IN ({wph})
+                 ORDER BY hour ASC, submitted_at ASC, rowid ASC
+                """,
+                [site_id, *window_hours],
+            ).fetchall():
+                candidates_map.setdefault(r["hour"], []).append(r)
+
         snapshot_hash = _snapshot_hash(
             revision,
             {
@@ -771,13 +1263,52 @@ def compute_accounting(
         actual = float(row["kwh"]) if row is not None else None
         if actual is None:
             missing_actual.append(key)
+        effective_id = row["effective_report_id"] if row is not None else None
+        candidates = candidates_map.get(key, [])
+        # 与 select_effective_report_row 完全一致的合格判定 + 最新一笔标记。
+        selected_id = None
+        for cand in reversed(candidates):  # 报送顺序最新在前遍历
+            eligible = cand["report_kind"] in ("initial", "supplement") or (
+                cand["report_kind"] == "correction"
+                and cand["review_state"] in ("pending", "approved")
+            )
+            if eligible:
+                selected_id = cand["report_id"]
+                break
         item: dict[str, Any] = {
             "hour": key,
             "hour_of_day": h,
             "window": window,
             "baseline_kwh": base,
             "actual_kwh": actual,
-            "effective_report_id": row["effective_report_id"] if row is not None else None,
+            "effective_report_id": effective_id,
+            "selection_rule": (
+                "从初报/补报/普通待复核改报/已通过改报中，按最初报送顺序"
+                "(submitted_at,rowid)取最新一笔；已退回改报不参与"
+            ),
+            "selection_selected_report_id": selected_id,
+            "selection_matches_materialized": (
+                selected_id is None or effective_id == selected_id
+            ),
+            "selection_candidates": [
+                {
+                    "report_id": c["report_id"],
+                    "report_kind": c["report_kind"],
+                    "review_state": c["review_state"],
+                    "recon_state": c["recon_state"] if "recon_state" in c.keys() else "none",
+                    "kwh": c["kwh"],
+                    "submitted_at": c["submitted_at"],
+                    "eligible": (
+                        c["report_kind"] in ("initial", "supplement")
+                        or (
+                            c["report_kind"] == "correction"
+                            and c["review_state"] in ("pending", "approved")
+                        )
+                    ),
+                    "selected_by_rule": c["report_id"] == selected_id,
+                }
+                for c in candidates
+            ],
         }
         if base is not None and actual is not None:
             if window == "activity":
